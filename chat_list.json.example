@@ -1,0 +1,6 @@
+[
+    {
+        "source": "source_id",
+        "destination": ["destination_id"]
+    }
+]
