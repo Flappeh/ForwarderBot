@@ -135,6 +135,23 @@ func largestPhotoSize(p *tg.Photo) (thumbType string, ok bool) {
 	return thumbType, ok
 }
 
+// mediaPlaceholder returns the text sent in place of a media type we do not forward ("" for forwarded or unknown types).
+func mediaPlaceholder(md tg.MessageMediaClass) string {
+	switch v := md.(type) {
+	case *tg.MessageMediaPoll:
+		return "[poll]"
+	case *tg.MessageMediaDice:
+		return fmt.Sprintf("[dice %s %d]", v.Emoticon, v.Value)
+	case *tg.MessageMediaGeo, *tg.MessageMediaGeoLive, *tg.MessageMediaVenue:
+		return "[location]"
+	case *tg.MessageMediaContact:
+		return "[contact]"
+	case *tg.MessageMediaWebPage:
+		return "[link]"
+	}
+	return ""
+}
+
 // download fetches a whole file into memory, holding one of the Reader's download slots.
 // size is a capacity hint (0 if unknown); the result is rejected if it exceeds model.MaxMediaBytes.
 func (r *Reader) download(ctx context.Context, loc tg.InputFileLocationClass, size int64) ([]byte, error) {
@@ -174,7 +191,11 @@ func (r *Reader) buildPost(ctx context.Context, srcID int64, msgs []*tg.Message)
 		}
 	}
 
+	placeholder := ""
 	for _, m := range msgs {
+		if ph := mediaPlaceholder(m.Media); ph != "" {
+			placeholder = ph
+		}
 		switch md := m.Media.(type) {
 		case *tg.MessageMediaPhoto:
 			ph, ok := md.Photo.(*tg.Photo)
@@ -209,7 +230,10 @@ func (r *Reader) buildPost(ctx context.Context, srcID int64, msgs []*tg.Message)
 			}
 			p.Media = append(p.Media, model.Media{Kind: kind, Filename: name, Data: data, Width: w, Height: h, Duration: dur, Spoiler: md.Spoiler})
 		}
-		// Other media (poll, geo, contact, web page) is text-only: ignored here.
+		// Other media (poll, geo, contact, web page) is not forwarded; it gets a placeholder only when there is nothing else to send.
+	}
+	if p.Text == "" && len(p.Media) == 0 {
+		p.Text = placeholder
 	}
 	return p, nil
 }

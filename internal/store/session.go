@@ -9,6 +9,7 @@ import (
 const sessionKey = "mtproto_session"
 
 // SessionStorage returns a gotd session.Storage backed by the kv table.
+// Legacy: the reader now uses SESSION_FILE; this is only the source for the one-time migration.
 func (s *Store) SessionStorage() session.Storage { return sessionStorage{s} }
 
 type sessionStorage struct{ s *Store }

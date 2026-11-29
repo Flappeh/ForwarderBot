@@ -37,9 +37,20 @@ Reads posts from Telegram channels you subscribe to (user account, MTProto) and 
 | `BOT_PASSWORD` / `_FILE` | (required) | Password used to claim ownership |
 | `DATABASE_URL` / `_FILE` | (required) | pgx connection URL |
 | `HEALTH_ADDR` | `:8080` | `/healthz` listen address |
-| `CATCHUP_INTERVAL` | `2m` | How often history is re-checked for missed posts |
+| `CATCHUP_INTERVAL` | `1m` | How often history is re-checked for missed posts |
+| `SESSION_FILE` | `/data/session.json` | MTProto session file (see Session storage) |
 
 Any variable can be given as `NAME_FILE=/path`, in which case the trimmed file contents are used.
+
+## Session storage
+
+The MTProto (reader) session is a file, not a database row. `stack.yml` bind-mounts the host directory `/mnt/swarmvol/TeleForwardBot` (an NFS share that every swarm node mounts) into the container at `/data`, so all nodes read and write the same `session.json`. The file is written atomically (temp file, fsync, `chmod 0600`, rename) and the directory must be writable by the container, which is why the service runs as `user: "0:0"`.
+
+On first start, if `SESSION_FILE` does not exist and the legacy Postgres `kv` row `mtproto_session` exists, the session is copied into the file once and logged. The DB row is not deleted.
+
+Only one instance is active at a time: the Postgres advisory lock is the singleton lock. If the active node dies, its connection drops, the lock is released, and a surviving node acquires it and takes over using the shared session file. Keep `replicas: 1`; the update order is `stop-first`.
+
+Ensure `/mnt/swarmvol/TeleForwardBot` exists on the NFS export before deploying.
 
 ## First run
 

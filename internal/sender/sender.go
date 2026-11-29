@@ -45,15 +45,30 @@ func New(b *bot.Bot, st model.Store, log *slog.Logger) *Sender {
 // Deliver sends p to chatID and returns the chat id to use from now on (changes on migration to a supergroup).
 func (s *Sender) Deliver(ctx context.Context, chatID int64, p *model.Post) (int64, error) {
 	text := withNote(p.Text, p.Skipped)
+	if len(p.Media) == 0 && text == "" {
+		s.log.Warn("sender: nothing to send", "chat", chatID, "msg", p.MsgID, "why", "post has no text and no supported media")
+		return chatID, nil
+	}
+	if err := s.post(ctx, &chatID, text, p); err != nil {
+		return chatID, err
+	}
+	kinds := []string{}
+	if text != "" {
+		kinds = append(kinds, "text")
+	}
+	for _, m := range p.Media {
+		kinds = append(kinds, string(m.Kind))
+	}
+	s.log.Info("sender: sent", "chat", chatID, "msg", p.MsgID, "kinds", kinds)
+	return chatID, nil
+}
 
+// post sends text and media of p to *chatID, following chat migrations.
+func (s *Sender) post(ctx context.Context, chatID *int64, text string, p *model.Post) error {
 	if len(p.Media) == 0 {
-		if text == "" {
-			return chatID, nil
-		}
-		err := s.send(ctx, &chatID, func(c int64) error {
+		return s.send(ctx, chatID, func(c int64) error {
 			return s.sendText(ctx, c, text, p.Entities)
 		})
-		return chatID, err
 	}
 
 	// Text rides as the caption of the first item when it fits; otherwise it goes as its own message.
@@ -63,24 +78,23 @@ func (s *Sender) Deliver(ctx context.Context, chatID int64, p *model.Post) (int6
 		if i == 0 && captionOK {
 			caption, ents = text, p.Entities
 		}
-		err := s.send(ctx, &chatID, func(c int64) error {
+		err := s.send(ctx, chatID, func(c int64) error {
 			if len(ch) == 1 {
 				return s.sendSingle(ctx, c, ch[0], caption, ents)
 			}
 			return s.sendGroup(ctx, c, ch, caption, ents)
 		})
 		if err != nil {
-			return chatID, err
+			return err
 		}
 	}
 
 	if text != "" && !captionOK {
-		err := s.send(ctx, &chatID, func(c int64) error {
+		return s.send(ctx, chatID, func(c int64) error {
 			return s.sendText(ctx, c, text, p.Entities)
 		})
-		return chatID, err
 	}
-	return chatID, nil
+	return nil
 }
 
 // Notify sends text to the owner (kv "owner_id"). Best effort: failures are logged only.

@@ -19,9 +19,11 @@ import (
 	"github.com/gotd/td/telegram/query/dialogs"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/flappeh/forwarderbot/internal/config"
 	"github.com/flappeh/forwarderbot/internal/model"
+	"github.com/flappeh/forwarderbot/internal/sessionfile"
 )
 
 var _ model.Reader = (*Reader)(nil)
@@ -32,16 +34,18 @@ const (
 	channelsTTL  = 60 * time.Second
 	seenCap      = 1000
 	maxBackoff   = 60 * time.Second
-	defaultPoll  = 2 * time.Minute
+	defaultPoll  = time.Minute
 	maxDownloads = 2 // concurrent media downloads (used by download)
+
+	watchdogEvery      = 5 * time.Minute // session probe interval (passed to watchdog)
+	reloginNoticeEvery = 6 * time.Hour   // minimum gap between re-login notices
+	reloginText        = "Reader session expired or was revoked. Open the bot menu and tap 'Login reader'."
 )
 
 var errNotLoggedIn = errors.New("reader: not logged in")
 
-// sessionStorer is implemented by the store (gotd session.Storage).
-type sessionStorer interface {
-	SessionStorage() telegram.SessionStorage
-}
+// reloginErrs are RPC errors that mean the user session cannot be used again without logging in.
+var reloginErrs = []string{"AUTH_KEY_UNREGISTERED", "SESSION_REVOKED", "SESSION_EXPIRED", "USER_DEACTIVATED", "AUTH_KEY_DUPLICATED"}
 
 // Reader implements model.Reader.
 type Reader struct {
@@ -53,16 +57,20 @@ type Reader struct {
 	sess telegram.SessionStorage
 
 	// client is replaced on every connection attempt (gotd Client is single-use).
-	cmu    sync.RWMutex
-	client *telegram.Client
+	cmu        sync.RWMutex
+	client     *telegram.Client
+	sessCancel context.CancelFunc // ends the current client.Run so Run reconnects
+	live       *liveSession       // current session's update manager; nil when no session is up
 
 	disp    tg.UpdateDispatcher
 	dlSem   chan struct{}
 	loginCh chan struct{}
 	ctx     context.Context // Run's context, used by album flush timers
 
-	status   atomic.Value // string
-	loggedIn atomic.Bool
+	status      atomic.Value // string
+	loggedIn    atomic.Bool
+	wasLoggedIn atomic.Bool // set once a login succeeds; a later logout means re-login is needed
+	relogin     *notifyThrottle
 
 	mu   sync.RWMutex // guards srcs
 	srcs map[int64]*srcState
@@ -73,6 +81,14 @@ type Reader struct {
 
 	albumMu sync.Mutex
 	albums  map[albumKey]*album
+}
+
+// liveSession is one connected session: its update manager and the channels already tracked by it.
+// tracked is guarded by Reader.cmu.
+type liveSession struct {
+	mgr     *updates.Manager
+	api     *tg.Client
+	tracked map[int64]bool
 }
 
 // srcState is one enabled source. Fields below mu are guarded by mu; run
@@ -105,24 +121,21 @@ type album struct {
 	timer *time.Timer
 }
 
-// New builds a Reader. The store must provide SessionStorage() (the store does).
+// New builds a Reader. The MTProto session is kept in cfg.SessionFile.
 func New(cfg config.Config, st model.Store, snd model.Sender, pr model.Prompter, log *slog.Logger) *Reader {
-	ss, ok := st.(sessionStorer)
-	if !ok {
-		panic("reader: model.Store must provide SessionStorage()")
-	}
 	r := &Reader{
 		cfg:     cfg,
 		st:      st,
 		snd:     snd,
 		pr:      pr,
 		log:     log,
-		sess:    ss.SessionStorage(),
+		sess:    sessionfile.New(cfg.SessionFile),
 		dlSem:   make(chan struct{}, maxDownloads),
 		loginCh: make(chan struct{}, 1),
 		srcs:    map[int64]*srcState{},
 		albums:  map[albumKey]*album{},
 		ctx:     context.Background(),
+		relogin: &notifyThrottle{now: time.Now, every: reloginNoticeEvery},
 	}
 	r.status.Store("connecting")
 	r.disp = tg.NewUpdateDispatcher()
@@ -157,6 +170,7 @@ func (r *Reader) Run(ctx context.Context) error {
 	if err := r.Reload(ctx); err != nil {
 		r.log.Error("reader: initial reload", "err", err)
 	}
+	go r.watchdog(ctx, watchdogEvery)
 	backoff := time.Second
 	for {
 		up, err := r.session(ctx)
@@ -186,17 +200,25 @@ func (r *Reader) session(ctx context.Context) (up bool, err error) {
 		}
 	}()
 
+	defer func() {
+		r.cmu.Lock()
+		r.live = nil
+		r.cmu.Unlock()
+	}()
+
 	mgr := updates.New(updates.Config{Handler: r.disp})
 	client := telegram.NewClient(r.cfg.APIID, r.cfg.APIHash, telegram.Options{
 		SessionStorage: r.sess,
 		UpdateHandler:  mgr,
 	})
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	r.cmu.Lock()
-	r.client = client
+	r.client, r.sessCancel = client, cancel
 	r.cmu.Unlock()
 	r.status.Store("connecting")
 
-	err = client.Run(ctx, func(ctx context.Context) error {
+	err = client.Run(sctx, func(ctx context.Context) error {
 		user, err := r.authorize(ctx, client)
 		if err != nil {
 			return err
@@ -210,11 +232,20 @@ func (r *Reader) session(ctx context.Context) (up bool, err error) {
 		}
 		r.status.Store("logged in as " + name)
 		r.loggedIn.Store(true)
+		r.wasLoggedIn.Store(true)
+		r.relogin.reset()
 		up = true
 
 		api := client.API()
+		live := &liveSession{mgr: mgr, api: api, tracked: map[int64]bool{}}
+		r.cmu.Lock()
+		r.live = live
+		r.cmu.Unlock()
 		return mgr.Run(ctx, api, user.ID, updates.AuthOptions{
-			OnStart: func(ctx context.Context) { go r.poll(ctx, api) },
+			OnStart: func(ctx context.Context) {
+				go r.trackChannels(ctx, live)
+				go r.poll(ctx, api)
+			},
 		})
 	})
 	return up, err
@@ -233,6 +264,9 @@ func (r *Reader) authorize(ctx context.Context, client *telegram.Client) (*tg.Us
 			return st.User, nil
 		}
 		r.status.Store("not logged in")
+		if r.wasLoggedIn.Load() {
+			r.notifyRelogin(ctx)
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -242,6 +276,51 @@ func (r *Reader) authorize(ctx context.Context, client *telegram.Client) (*tg.Us
 			r.log.Error("reader: login failed", "err", err)
 			r.notify(ctx, "Reader login failed: "+err.Error())
 		}
+	}
+}
+
+// watchdog probes a connected session every `every` until ctx is done.
+func (r *Reader) watchdog(ctx context.Context, every time.Duration) {
+	defer r.recoverLog("watchdog")
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		r.probe(ctx)
+	}
+}
+
+// probe checks the current session. If it needs a new login, the session is
+// marked logged out, the user is notified, and the client run is ended so Run
+// reconnects and waits for RequestLogin.
+func (r *Reader) probe(ctx context.Context) {
+	r.cmu.RLock()
+	c, cancel := r.client, r.sessCancel
+	r.cmu.RUnlock()
+	if c == nil || cancel == nil || !r.LoggedIn() {
+		return
+	}
+	st, err := c.Auth().Status(ctx)
+	if err != nil {
+		r.log.Warn("reader: session probe", "err", err)
+	}
+	if !needsRelogin(err, err == nil && st.Authorized) {
+		return
+	}
+	r.loggedIn.Store(false)
+	r.status.Store("not logged in")
+	r.notifyRelogin(ctx)
+	cancel()
+}
+
+// notifyRelogin sends the re-login notice unless one was sent within reloginNoticeEvery.
+func (r *Reader) notifyRelogin(ctx context.Context) {
+	if r.relogin.allow() {
+		r.notify(ctx, reloginText)
 	}
 }
 
@@ -308,6 +387,9 @@ func (r *Reader) catchUp(ctx context.Context, api *tg.Client, st *srcState) erro
 			return err
 		}
 		msgs := messagesAbove(raw, floor)
+		if len(msgs) > 0 {
+			r.log.Info("reader: catch-up", "source", snap.src.Title, "new", len(msgs), "floor", floor)
+		}
 		if active {
 			for _, m := range msgs {
 				r.ingest(ctx, snap.src.ID, m)
@@ -347,12 +429,14 @@ func (r *Reader) onChannelMessage(ctx context.Context, _ tg.Entities, u *tg.Upda
 	defer r.recoverLog("channel message")
 	m, ok := u.Message.(*tg.Message)
 	if !ok {
+		r.log.Info("reader: update ignored", "type", fmt.Sprintf("%T", u.Message))
 		return nil
 	}
 	p, ok := m.PeerID.(*tg.PeerChannel)
 	if !ok {
 		return nil
 	}
+	r.log.Info("reader: update", "channel", p.ChannelID, "msg", m.ID, "grouped", m.GroupedID, "source_known", r.source(p.ChannelID) != nil)
 	r.ingest(ctx, p.ChannelID, m)
 	return nil
 }
@@ -435,7 +519,7 @@ func (r *Reader) process(ctx context.Context, st *srcState, msgs []*tg.Message) 
 			fresh = append(fresh, m)
 		}
 	}
-	src, routes := st.src, activeRoutes(st.routes)
+	src, all := st.src, st.routes
 	st.mu.Unlock()
 	if len(fresh) == 0 {
 		return
@@ -445,14 +529,34 @@ func (r *Reader) process(ctx context.Context, st *srcState, msgs []*tg.Message) 
 	if err != nil {
 		r.log.Error("reader: build post", "source", src.Title, "err", err)
 		r.notify(ctx, fmt.Sprintf("Skipped post from %s: %v", src.Title, err))
+		for _, rt := range all {
+			outcome := fmt.Sprintf("error(%v)", err)
+			if rt.Paused {
+				outcome = "paused"
+			}
+			r.logRoute(src, rt, outcome)
+		}
 	} else {
-		r.deliver(ctx, src, post, routesFor(routes, post.Text))
+		r.log.Info("reader: post", "source", src.Title, "msg_ids", msgIDs(fresh), "text_len", len(post.Text),
+			"media", mediaKinds(post.Media), "skipped", post.Skipped, "active_routes", len(activeRoutes(all)))
+		for _, rt := range all {
+			if reason := routeSkip(rt, post.Text); reason != "" {
+				r.logRoute(src, rt, reason)
+			}
+		}
+		r.deliver(ctx, src, post, routesFor(all, post.Text))
 	}
 	r.commit(ctx, st, fresh)
 }
 
+// logRoute logs the outcome of one route for a post.
+func (r *Reader) logRoute(src model.Source, rt model.Route, outcome string) {
+	r.log.Info("reader: route result", "source", src.Title, "target", rt.TargetID, "outcome", outcome)
+}
+
 // deliver fans post out to the given routes concurrently and waits for all.
 func (r *Reader) deliver(ctx context.Context, src model.Source, post *model.Post, routes []model.Route) {
+	empty := post.Text == "" && post.Skipped == "" && len(post.Media) == 0
 	var (
 		wg       sync.WaitGroup
 		migrated atomic.Bool
@@ -466,7 +570,13 @@ func (r *Reader) deliver(ctx context.Context, src model.Source, post *model.Post
 			if err != nil {
 				r.log.Error("reader: deliver", "source", src.Title, "target", rt.TargetID, "err", err)
 				r.notify(ctx, fmt.Sprintf("Delivery failed %s -> %d: %v", src.Title, rt.TargetID, err))
+				r.logRoute(src, rt, fmt.Sprintf("error(%v)", err))
 				return
+			}
+			if empty {
+				r.logRoute(src, rt, "empty (nothing to send)")
+			} else {
+				r.logRoute(src, rt, "delivered")
 			}
 			if newID != rt.TargetID {
 				if err := r.st.MigrateTarget(ctx, rt.TargetID, newID); err != nil {
@@ -491,6 +601,7 @@ func (r *Reader) skip(ctx context.Context, st *srcState, msgs []*tg.Message) {
 	}
 	st.run.Lock()
 	defer st.run.Unlock()
+	r.log.Info("reader: post skipped", "source", st.snapshot().src.Title, "msg_ids", msgIDs(msgs), "reason", "no active routes")
 	r.commit(ctx, st, msgs)
 }
 
@@ -525,7 +636,6 @@ func (r *Reader) Reload(ctx context.Context) error {
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	next := make(map[int64]*srcState, len(srcs))
 	for _, s := range srcs {
 		st := r.srcs[s.ID]
@@ -539,7 +649,61 @@ func (r *Reader) Reload(ctx context.Context) error {
 		next[s.ID] = st
 	}
 	r.srcs = next
+	r.mu.Unlock()
+
+	r.cmu.RLock()
+	live := r.live
+	r.cmu.RUnlock()
+	if live != nil {
+		r.trackChannels(ctx, live)
+	}
 	return nil
+}
+
+// trackChannels asks the session's update manager to track every source channel it does not track yet.
+// Without this the manager drops live updates from channels it has no stored state for.
+func (r *Reader) trackChannels(ctx context.Context, live *liveSession) {
+	defer r.recoverLog("track channels")
+	r.mu.RLock()
+	srcs := make([]model.Source, 0, len(r.srcs))
+	for _, st := range r.srcs {
+		srcs = append(srcs, st.snapshot().src)
+	}
+	r.mu.RUnlock()
+	for _, s := range srcs {
+		if ctx.Err() != nil {
+			return
+		}
+		r.cmu.RLock()
+		done := live.tracked[s.ID]
+		r.cmu.RUnlock()
+		if done {
+			continue
+		}
+		var full *tg.MessagesChatFull
+		err := r.flood(ctx, func() error {
+			var err error
+			full, err = live.api.ChannelsGetFullChannel(ctx, &tg.InputChannel{ChannelID: s.ID, AccessHash: s.AccessHash})
+			return err
+		})
+		if err != nil {
+			r.log.Warn("reader: track channel", "source", s.Title, "err", err)
+			continue
+		}
+		pts, ok := channelPts(full)
+		if !ok {
+			r.log.Warn("reader: track channel", "source", s.Title, "err", "no channel pts")
+			continue
+		}
+		if err := live.mgr.TrackChannel(ctx, s.ID, s.AccessHash, pts); err != nil {
+			r.log.Warn("reader: track channel", "source", s.Title, "err", err)
+			continue
+		}
+		r.cmu.Lock()
+		live.tracked[s.ID] = true
+		r.cmu.Unlock()
+		r.log.Info("reader: tracking channel", "id", s.ID, "title", s.Title, "pts", pts)
+	}
 }
 
 // ListChannels returns subscribed channels and supergroups, cached for 60s.
@@ -634,6 +798,54 @@ func (s *srcState) route(id int) (fresh, active bool) {
 
 // ---- pure helpers ----
 
+// channelPts returns the pts of a channel from its full-channel reply.
+func channelPts(full *tg.MessagesChatFull) (int, bool) {
+	if full == nil {
+		return 0, false
+	}
+	cf, ok := full.FullChat.(*tg.ChannelFull)
+	if !ok {
+		return 0, false
+	}
+	return cf.Pts, true
+}
+
+// needsRelogin reports whether a session probe shows the user must log in again.
+// Transient errors (network, flood wait) are not re-login.
+func needsRelogin(err error, authorized bool) bool {
+	if err != nil {
+		return tgerr.Is(err, reloginErrs...)
+	}
+	return !authorized
+}
+
+// notifyThrottle lets one event through per every, timed by now.
+type notifyThrottle struct {
+	mu    sync.Mutex
+	now   func() time.Time
+	every time.Duration
+	last  time.Time // zero until the first allow
+}
+
+// allow reports whether an event may fire now, and records it if so.
+func (t *notifyThrottle) allow() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	if !t.last.IsZero() && now.Sub(t.last) < t.every {
+		return false
+	}
+	t.last = now
+	return true
+}
+
+// reset lets the next allow pass immediately.
+func (t *notifyThrottle) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.last = time.Time{}
+}
+
 // isSkipped: an id at or below floor, or already seen, is not processed again.
 func isSkipped(floor int, seen *idSet, id int) bool {
 	return id <= floor || seen.has(id)
@@ -686,20 +898,45 @@ func anyActive(rs []model.Route) bool {
 	return false
 }
 
+// routeSkip returns why rt gets no delivery of text: "paused", "filtered(allow)" or
+// "filtered(block)". It returns "" when the route delivers.
+func routeSkip(rt model.Route, text string) string {
+	switch {
+	case rt.Paused:
+		return "paused"
+	case len(rt.Allow) > 0 && !model.MatchAny(rt.Allow, text):
+		return "filtered(allow)"
+	case model.MatchAny(rt.Block, text):
+		return "filtered(block)"
+	}
+	return ""
+}
+
 // routesFor returns the unpaused routes whose Allow/Block keywords accept text.
 func routesFor(rs []model.Route, text string) []model.Route {
 	var out []model.Route
 	for _, rt := range rs {
-		if rt.Paused {
-			continue
+		if routeSkip(rt, text) == "" {
+			out = append(out, rt)
 		}
-		if len(rt.Allow) > 0 && !model.MatchAny(rt.Allow, text) {
-			continue
-		}
-		if model.MatchAny(rt.Block, text) {
-			continue
-		}
-		out = append(out, rt)
+	}
+	return out
+}
+
+// msgIDs lists message ids for logs.
+func msgIDs(msgs []*tg.Message) []int {
+	out := make([]int, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, m.ID)
+	}
+	return out
+}
+
+// mediaKinds lists the kind of each media item for logs.
+func mediaKinds(ms []model.Media) []model.MediaKind {
+	out := make([]model.MediaKind, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, m.Kind)
 	}
 	return out
 }

@@ -28,9 +28,18 @@ func TestSessionRoundTrip(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
 	ss := s.SessionStorage()
-	if _, err := ss.LoadSession(ctx); err != nil && err != session.ErrNotFound {
+	prev, err := ss.LoadSession(ctx)
+	if err != nil && err != session.ErrNotFound {
 		t.Fatal(err)
 	}
+	// Restore (or remove) the real session so tests never clobber live data.
+	t.Cleanup(func() {
+		if err == nil {
+			_ = ss.StoreSession(ctx, prev)
+		} else {
+			_, _ = s.pool.Exec(ctx, `DELETE FROM kv WHERE key = 'mtproto_session'`)
+		}
+	})
 	if err := ss.StoreSession(ctx, []byte("abc")); err != nil {
 		t.Fatal(err)
 	}

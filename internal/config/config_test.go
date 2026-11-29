@@ -36,8 +36,11 @@ func TestLoadDefaults(t *testing.T) {
 	if c.HealthAddr != ":8080" {
 		t.Errorf("HealthAddr = %q, want :8080", c.HealthAddr)
 	}
-	if c.PollEvery != 2*time.Minute {
-		t.Errorf("PollEvery = %v, want 2m", c.PollEvery)
+	if c.PollEvery != time.Minute {
+		t.Errorf("PollEvery = %v, want 1m", c.PollEvery)
+	}
+	if c.SessionFile != "/data/session.json" {
+		t.Errorf("SessionFile = %q, want /data/session.json", c.SessionFile)
 	}
 }
 
@@ -45,11 +48,12 @@ func TestLoadOverrides(t *testing.T) {
 	m := validEnv()
 	m["HEALTH_ADDR"] = ":9090"
 	m["CATCHUP_INTERVAL"] = "30s"
+	m["SESSION_FILE"] = "/tmp/s.json"
 	c, err := load(fakeEnv(m), noFile)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if c.HealthAddr != ":9090" || c.PollEvery != 30*time.Second {
+	if c.HealthAddr != ":9090" || c.PollEvery != 30*time.Second || c.SessionFile != "/tmp/s.json" {
 		t.Errorf("overrides not applied: %+v", c)
 	}
 }

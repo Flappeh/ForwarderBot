@@ -187,6 +187,10 @@ func (c *Control) onMessage(ctx context.Context, m *models.Message) {
 		}
 		return
 	}
+	if c.keypadOpen() {
+		c.deleteMsg(ctx, m) // a typed code would be invalidated by Telegram, and must not stay in chat
+		return
+	}
 	if p := c.takePending(); p != nil {
 		c.answer(ctx, m, p)
 	}
@@ -287,12 +291,15 @@ func (c *Control) route(ctx context.Context, cq *models.CallbackQuery) error {
 	if owner == 0 || cq.From.ID != owner {
 		return nil
 	}
+	c.clearKeywordPending()
+	r := refOf(cq)
+	if key, ok := parseKeypad(cq.Data); ok {
+		return c.keypadPress(ctx, r, key)
+	}
 	a, err := parseData(cq.Data)
 	if err != nil {
 		return err
 	}
-	c.clearKeywordPending()
-	r := refOf(cq)
 	arg := func(i int) int64 { return a.args[i] }
 	switch a.op {
 	case "m":

@@ -136,3 +136,24 @@ func TestCodeDigits(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaPlaceholder(t *testing.T) {
+	cases := []struct {
+		name string
+		md   tg.MessageMediaClass
+		want string
+	}{
+		{"poll", &tg.MessageMediaPoll{}, "[poll]"},
+		{"dice", &tg.MessageMediaDice{Emoticon: "🎲", Value: 4}, "[dice 🎲 4]"},
+		{"geo", &tg.MessageMediaGeo{}, "[location]"},
+		{"contact", &tg.MessageMediaContact{}, "[contact]"},
+		{"webpage", &tg.MessageMediaWebPage{}, "[link]"},
+		{"photo is forwarded", &tg.MessageMediaPhoto{}, ""},
+		{"nil", nil, ""},
+	}
+	for _, tc := range cases {
+		if got := mediaPlaceholder(tc.md); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

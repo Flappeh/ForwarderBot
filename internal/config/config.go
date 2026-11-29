@@ -17,7 +17,8 @@ type Config struct {
 	BotPassword string        // BOT_PASSWORD (required) — owner claim via /login <pw>
 	DatabaseURL string        // DATABASE_URL (required, pgx URL)
 	HealthAddr  string        // HEALTH_ADDR default ":8080"
-	PollEvery   time.Duration // CATCHUP_INTERVAL default 2m
+	PollEvery   time.Duration // CATCHUP_INTERVAL default 1m
+	SessionFile string        // SESSION_FILE default /data/session.json (MTProto session, shared via NFS)
 }
 
 // Load reads config from the process environment.
@@ -61,6 +62,7 @@ func load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 	c.BotPassword = required("BOT_PASSWORD")
 	c.DatabaseURL = required("DATABASE_URL")
 	c.HealthAddr = orDefault("HEALTH_ADDR", ":8080")
+	c.SessionFile = orDefault("SESSION_FILE", "/data/session.json")
 
 	if apiID != "" {
 		n, err := strconv.Atoi(apiID)
@@ -70,7 +72,7 @@ func load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 		c.APIID = n
 	}
 
-	c.PollEvery = 2 * time.Minute
+	c.PollEvery = time.Minute
 	if v := get("CATCHUP_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil || d <= 0 {

@@ -4,8 +4,15 @@ services:
   forwarder:
     image: registry.int.flappeh.my.id/forwarderbot:latest
     env_file: .env
+    # Runs as root so the NFS-backed bind mount is writable for the session file.
+    user: "0:0"
     environment:
       HEALTH_ADDR: ":8080"
+      SESSION_FILE: /data/session.json
+    volumes:
+      - type: bind
+        source: /mnt/swarmvol/TeleForwardBot
+        target: /data
     deploy:
       replicas: 1
       update_config:

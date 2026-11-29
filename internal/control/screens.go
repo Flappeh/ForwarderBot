@@ -239,6 +239,33 @@ func targetScreen(t model.Target) Screen {
 	}
 }
 
+// keypadScreen is the login code pad: digits so far, then a phone-pad layout.
+func keypadScreen(digits string) Screen {
+	key := func(label, k string) models.InlineKeyboardButton { return btn(label, keypadData(k)) }
+	return Screen{
+		Text: askPrompt("code") + "\nCode: " + spacedCode(digits),
+		Markup: kb(
+			row(key("1", "1"), key("2", "2"), key("3", "3")),
+			row(key("4", "4"), key("5", "5"), key("6", "6")),
+			row(key("7", "7"), key("8", "8"), key("9", "9")),
+			row(key("⌫", kpBack), key("0", "0"), key("✅ Submit", kpOK)),
+			row(key("❌ Cancel", kpCancel)),
+		),
+	}
+}
+
+// spacedCode renders "12" as "1 2 _ _ _": digits spaced, placeholders up to codeLen.
+func spacedCode(digits string) string {
+	cells := make([]string, max(len(digits), codeLen))
+	for i := range cells {
+		cells[i] = "_"
+		if i < len(digits) {
+			cells[i] = digits[i : i+1]
+		}
+	}
+	return strings.Join(cells, " ")
+}
+
 func textScreen(text, back string) Screen {
 	return Screen{Text: text, Markup: kb(row(btn("⬅ Back", back)))}
 }

@@ -1,12 +1,66 @@
 package reader
 
 import (
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 
 	"github.com/flappeh/forwarderbot/internal/model"
 )
+
+func TestNeedsRelogin(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		authorized bool
+		want       bool
+	}{
+		{"authorized, no error", nil, true, false},
+		{"not authorized, no error", nil, false, true},
+		{"transient network error", errors.New("connection reset"), false, false},
+		{"flood wait is not relogin", tgerr.New(420, "FLOOD_WAIT_30"), true, false},
+		{"unregistered key", tgerr.New(401, "AUTH_KEY_UNREGISTERED"), false, true},
+		{"revoked", tgerr.New(401, "SESSION_REVOKED"), false, true},
+		{"expired", tgerr.New(401, "SESSION_EXPIRED"), false, true},
+		{"deactivated", tgerr.New(401, "USER_DEACTIVATED"), false, true},
+		{"duplicated key", tgerr.New(406, "AUTH_KEY_DUPLICATED"), false, true},
+		{"wrapped revoked", errors.Join(errors.New("probe"), tgerr.New(401, "SESSION_REVOKED")), false, true},
+		{"unrelated rpc error", tgerr.New(500, "INTERNAL"), false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := needsRelogin(tc.err, tc.authorized); got != tc.want {
+				t.Fatalf("needsRelogin(%v, %v) = %v, want %v", tc.err, tc.authorized, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNotifyThrottle(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	th := &notifyThrottle{now: func() time.Time { return now }, every: 6 * time.Hour}
+	if !th.allow() {
+		t.Fatal("first event must pass")
+	}
+	now = now.Add(5 * time.Hour)
+	if th.allow() {
+		t.Fatal("event within 6h must be suppressed")
+	}
+	now = now.Add(time.Hour)
+	if !th.allow() {
+		t.Fatal("event at 6h must pass")
+	}
+	if th.allow() {
+		t.Fatal("event right after a pass must be suppressed")
+	}
+	th.reset()
+	if !th.allow() {
+		t.Fatal("event after reset must pass immediately")
+	}
+}
 
 func TestIsSkipped(t *testing.T) {
 	var seen idSet
@@ -156,4 +210,17 @@ func equalIDs(a, b []int64) bool {
 		}
 	}
 	return true
+}
+
+func TestChannelPts(t *testing.T) {
+	if _, ok := channelPts(nil); ok {
+		t.Error("nil reply: want ok=false")
+	}
+	if _, ok := channelPts(&tg.MessagesChatFull{FullChat: &tg.ChatFull{}}); ok {
+		t.Error("non-channel full chat: want ok=false")
+	}
+	pts, ok := channelPts(&tg.MessagesChatFull{FullChat: &tg.ChannelFull{Pts: 42}})
+	if !ok || pts != 42 {
+		t.Errorf("channelPts = %d, %v; want 42, true", pts, ok)
+	}
 }

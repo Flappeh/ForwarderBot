@@ -232,6 +232,75 @@ func TestPendingKeywordClearKeepsAsk(t *testing.T) {
 	}
 }
 
+func TestParseKeypad(t *testing.T) {
+	for _, s := range []string{"kp:0", "kp:9", "kp:b", "kp:ok", "kp:x"} {
+		if _, ok := parseKeypad(s); !ok {
+			t.Errorf("parseKeypad(%q): want ok", s)
+		}
+	}
+	for _, s := range []string{"kp:", "kp:10", "kp:z", "kp:1:2", "kp:-100:-200", "rt:1:2", "kp"} {
+		if _, ok := parseKeypad(s); ok {
+			t.Errorf("parseKeypad(%q): want not keypad", s)
+		}
+	}
+}
+
+func TestApplyKey(t *testing.T) {
+	d := ""
+	for _, k := range []string{"1", "2", kpBack, "3", kpOK} {
+		d = applyKey(d, k)
+	}
+	if d != "13" {
+		t.Errorf("digits = %q, want 13", d)
+	}
+	if got := applyKey("", kpBack); got != "" {
+		t.Errorf("backspace on empty = %q", got)
+	}
+	full := strings.Repeat("9", maxCodeDigits)
+	if got := applyKey(full, "1"); got != full {
+		t.Errorf("digit past cap = %q", got)
+	}
+}
+
+func TestSpacedCode(t *testing.T) {
+	cases := map[string]string{
+		"":       "_ _ _ _ _",
+		"12":     "1 2 _ _ _",
+		"123456": "1 2 3 4 5 6",
+	}
+	for in, want := range cases {
+		if got := spacedCode(in); got != want {
+			t.Errorf("spacedCode(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestKeypadScreen(t *testing.T) {
+	s := keypadScreen("12")
+	if !strings.Contains(s.Text, "Code: 1 2 _ _ _") {
+		t.Errorf("keypad text = %q", s.Text)
+	}
+	for _, want := range []string{keypadData("5"), keypadData(kpBack), keypadData(kpOK), keypadData(kpCancel)} {
+		if !hasData(s, want) {
+			t.Errorf("keypad missing %q", want)
+		}
+	}
+	if n := countPrefix(s, "kp:"); n != 13 {
+		t.Errorf("keypad has %d buttons, want 13", n)
+	}
+}
+
+func TestKeypadCallbackDataFitsTelegramLimit(t *testing.T) {
+	for _, b := range allButtons(keypadScreen("12345678")) {
+		if len(b.CallbackData) > 64 {
+			t.Errorf("callback %q is %d bytes", b.CallbackData, len(b.CallbackData))
+		}
+		if _, ok := parseKeypad(b.CallbackData); !ok {
+			t.Errorf("callback %q does not parse as keypad", b.CallbackData)
+		}
+	}
+}
+
 func countPrefix(s Screen, prefix string) int {
 	n := 0
 	for _, b := range allButtons(s) {

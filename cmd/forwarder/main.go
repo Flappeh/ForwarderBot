@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -13,12 +14,14 @@ import (
 	"time"
 
 	"github.com/go-telegram/bot"
+	"github.com/gotd/td/session"
 
 	"github.com/flappeh/forwarderbot/internal/config"
 	"github.com/flappeh/forwarderbot/internal/control"
 	"github.com/flappeh/forwarderbot/internal/health"
 	"github.com/flappeh/forwarderbot/internal/reader"
 	"github.com/flappeh/forwarderbot/internal/sender"
+	"github.com/flappeh/forwarderbot/internal/sessionfile"
 	"github.com/flappeh/forwarderbot/internal/store"
 )
 
@@ -76,6 +79,11 @@ func run() int {
 	}()
 	log.Info("singleton lock acquired")
 
+	if err := migrateSession(ctx, log, st, cfg.SessionFile); err != nil {
+		log.Error("session migration", "err", err)
+		return 1
+	}
+
 	b, err := bot.New(cfg.BotToken,
 		bot.WithErrorsHandler(func(err error) { log.Error("bot", "err", err) }),
 		bot.WithAllowedUpdates(bot.AllowedUpdates{"message", "callback_query", "my_chat_member"}),
@@ -119,6 +127,27 @@ func run() int {
 		log.Warn("shutdown timed out", "after", shutdownTimeout)
 	}
 	return int(exitCode.Load())
+}
+
+// migrateSession copies the legacy Postgres session into SESSION_FILE once, when the
+// file does not exist yet. The DB row is left in place. Runs under the singleton lock.
+func migrateSession(ctx context.Context, log *slog.Logger, st *store.Store, path string) error {
+	fileSess := sessionfile.New(path)
+	if _, err := fileSess.LoadSession(ctx); err == nil || !errors.Is(err, session.ErrNotFound) {
+		return err
+	}
+	data, err := st.SessionStorage().LoadSession(ctx)
+	if errors.Is(err, session.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := fileSess.StoreSession(ctx, data); err != nil {
+		return err
+	}
+	log.Info("migrated mtproto session from postgres to file", "path", path)
+	return nil
 }
 
 // supervise runs fn, restarting it after panics or early returns, until ctx is cancelled.
