@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+.env.example
+venv
+bin
+*.exe
+Telegram_Forwarder
+chat_list.json
+docs
+README.md

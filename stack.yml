@@ -1,0 +1,24 @@
+version: "3.8"
+
+services:
+  forwarder:
+    image: registry.int.flappeh.my.id/forwarderbot:latest
+    env_file: .env
+    environment:
+      HEALTH_ADDR: ":8080"
+    deploy:
+      replicas: 1
+      update_config:
+        order: stop-first
+      restart_policy:
+        condition: any
+        delay: 5s
+      resources:
+        limits:
+          memory: 128M
+    healthcheck:
+      test: ["CMD", "/forwarder", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

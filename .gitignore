@@ -1,2 +1,6 @@
 venv
 .env
+bin/
+*.exe
+chat_list.json
+Telegram_Forwarder/
